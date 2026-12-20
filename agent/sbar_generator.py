@@ -5,9 +5,12 @@ Background, Assessment, Recommendation) for emergency intake personnel,
 and constructs valid HL7 FHIR R4 Transaction Bundles for hospital EHR interoperability.
 """
 
+import base64
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import uuid
+
+from agent.rules import normalize_temperature_c
 
 
 def generate_sbar_note(
@@ -76,8 +79,10 @@ def generate_sbar_note(
         vitals_parts.append(f"SpO2: {vitals['spo2']}%")
     if vitals.get("rr"):
         vitals_parts.append(f"RR: {vitals['rr']}/min")
-    if vitals.get("temp"):
-        vitals_parts.append(f"Temp: {vitals['temp']}°F")
+    if vitals.get("temp") is not None:
+        temp_c = normalize_temperature_c(vitals.get("temp"), vitals.get("temp_unit"))
+        if temp_c is not None:
+            vitals_parts.append(f"Temp: {temp_c:.1f}°C")
     if vitals.get("pain"):
         vitals_parts.append(f"Pain: {vitals['pain']}/10")
 
@@ -180,6 +185,8 @@ def generate_fhir_r4_bundle(
     vitals: Optional[Dict[str, Any]] = None,
     symptoms: Optional[List[str]] = None,
     comorbidities: Optional[List[str]] = None,
+    red_flags: Optional[List[str]] = None,
+    duration_days: float = 0.0,
     esi_level: int = 5,
     esi_rationale: str = "",
     sbar_text: str = "",
@@ -325,7 +332,7 @@ def generate_fhir_r4_bundle(
                 "request": {"method": "POST", "url": "Observation"},
             })
 
-    # 5. Condition Resources
+    # 5. Condition Resources (Comorbidities & Red Flags)
     for cond in comorbidities:
         entries.append({
             "fullUrl": f"urn:uuid:{uuid.uuid4()}",
@@ -355,8 +362,39 @@ def generate_fhir_r4_bundle(
             "request": {"method": "POST", "url": "Condition"},
         })
 
-    # 6. SBAR DocumentReference
+    for rf in (red_flags or []):
+        entries.append({
+            "fullUrl": f"urn:uuid:{uuid.uuid4()}",
+            "resource": {
+                "resourceType": "Condition",
+                "clinicalStatus": {
+                    "coding": [
+                        {
+                            "system": "http://terminology.hl7.org/CodeSystem/condition-clinical",
+                            "code": "active",
+                        }
+                    ]
+                },
+                "category": [
+                    {
+                        "coding": [
+                            {
+                                "system": "http://terminology.hl7.org/CodeSystem/condition-category",
+                                "code": "encounter-diagnosis",
+                            }
+                        ]
+                    }
+                ],
+                "code": {"text": f"Red Flag: {rf}"},
+                "subject": {"reference": patient_ref},
+                "note": [{"text": f"Duration: {duration_days:.1f} day(s)"}] if duration_days > 0 else [],
+            },
+            "request": {"method": "POST", "url": "Condition"},
+        })
+
+    # 6. SBAR DocumentReference (base64Binary per HL7 FHIR R4 spec)
     if sbar_text:
+        encoded_sbar = base64.b64encode(sbar_text.encode("utf-8")).decode("ascii")
         entries.append({
             "fullUrl": f"urn:uuid:{uuid.uuid4()}",
             "resource": {
@@ -372,8 +410,8 @@ def generate_fhir_r4_bundle(
                 "content": [
                     {
                         "attachment": {
-                            "contentType": "text/plain",
-                            "data": sbar_text,
+                            "contentType": "text/plain; charset=utf-8",
+                            "data": encoded_sbar,
                         }
                     }
                 ],

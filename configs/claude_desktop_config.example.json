@@ -1,0 +1,28 @@
+{
+  "mcpServers": {
+    "triage-rules": {
+      "command": "python",
+      "args": ["-m", "mcp_servers.triage_rules.server"],
+      "env": {
+        "MCP_TRANSPORT": "stdio",
+        "PYTHONPATH": "."
+      }
+    },
+    "triage-handoff": {
+      "command": "python",
+      "args": ["-m", "mcp_servers.triage_handoff.server"],
+      "env": {
+        "MCP_TRANSPORT": "stdio",
+        "PYTHONPATH": "."
+      }
+    },
+    "triage-context": {
+      "command": "python",
+      "args": ["-m", "mcp_servers.triage_context.server"],
+      "env": {
+        "MCP_TRANSPORT": "stdio",
+        "PYTHONPATH": "."
+      }
+    }
+  }
+}

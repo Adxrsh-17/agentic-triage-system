@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from copy import deepcopy
 from typing import Any, Dict, List, Literal, Optional, Tuple, TypedDict
@@ -22,7 +23,14 @@ from agent.llm import is_llm_available
 from agent.nodes.intake import run_intake
 from agent.nodes.risk import run_hybrid_risk
 from agent.nodes.safety import MANDATORY_DISCLAIMER, generate_safe_response, validate_safety_output
-from agent.rules import check_red_flags
+from agent.rules import (
+    ESI_1_THRESHOLDS,
+    RESUSCITATION_PATTERNS,
+    check_red_flags,
+    is_negated as rules_is_negated,
+    keyword_in_text,
+    normalize_temperature_c,
+)
 from agent.sbar_generator import generate_fhir_r4_bundle, generate_sbar_note
 from agent.schemas import IntakeResult, RiskLevel, RiskResult
 
@@ -38,6 +46,7 @@ load_dotenv(override=True)
 logger = logging.getLogger("multi-agent-triage")
 
 LOCAL_PATIENT_STORE: Dict[str, Dict[str, Any]] = {}
+_PATIENT_STORE_LOCK = threading.Lock()
 
 # Lazy singleton embedding model holder
 _EMBEDDING_MODEL = None
@@ -167,11 +176,12 @@ def _append_trace(
 
 
 def set_patient_context(user_id: str, age: int, conditions: List[str]) -> None:
-    LOCAL_PATIENT_STORE[user_id] = {
-        "user_id": user_id,
-        "age": age,
-        "conditions": [item.strip() for item in conditions if item.strip()],
-    }
+    with _PATIENT_STORE_LOCK:
+        LOCAL_PATIENT_STORE[user_id] = {
+            "user_id": user_id,
+            "age": age,
+            "conditions": [item.strip() for item in conditions if item.strip()],
+        }
 
 
 class PineconePatientMemory:
@@ -500,17 +510,8 @@ def generate_followup_questions_llm(
 
 
 def _is_negated(keyword: str, text: str, pertinent_negatives: Optional[List[str]] = None) -> bool:
-    if pertinent_negatives:
-        for neg in pertinent_negatives:
-            if keyword in neg.lower():
-                return True
-    pattern = rf"(?:denies|deny|denied|no|not|without|negative for|rules? out|not experiencing|zero)\s+(?:[a-zA-Z0-9_,-]+\s+){{0,5}}{re.escape(keyword)}"
-    match = re.search(pattern, text, re.IGNORECASE)
-    if match:
-        matched_str = match.group(0).lower()
-        if not any(b in matched_str for b in [" but ", " however ", " except ", " although ", " yet "]):
-            return True
-    return False
+    """Delegate to the single canonical NegEx implementation in agent.rules."""
+    return rules_is_negated(keyword, text, pertinent_negatives)
 
 
 def extract_symptoms(text: str) -> Dict[str, Any]:
@@ -653,17 +654,23 @@ def extract_vitals_from_text(text: str) -> Dict[str, Any]:
     vitals: Dict[str, Any] = {}
     lowered = text.lower()
 
-    # Blood pressure: e.g. 120/80, bp 130/85, bp: 90/60
-    bp_match = re.search(r"(?:bp|blood pressure)?\s*[:=]?\s*(\d{2,3})\s*/\s*(\d{2,3})", lowered)
+    # Blood pressure: require explicit BP / blood pressure prefix so 'pain 10/10' is never parsed as BP.
+    bp_match = re.search(
+        r"\b(?:bp|blood\s+pressure)\s*[:=]?\s*(\d{2,3})\s*/\s*(\d{2,3})\b",
+        lowered,
+    )
     if bp_match:
         try:
-            vitals["sbp"] = int(bp_match.group(1))
-            vitals["dbp"] = int(bp_match.group(2))
+            sbp_val = int(bp_match.group(1))
+            dbp_val = int(bp_match.group(2))
+            if 30 <= sbp_val <= 300 and 15 <= dbp_val <= 200:
+                vitals["sbp"] = sbp_val
+                vitals["dbp"] = dbp_val
         except (ValueError, TypeError):
             pass
 
     # Heart rate / pulse: e.g. hr 110, pulse 95, hr: 120, heart rate 102
-    hr_match = re.search(r"(?:hr|pulse|heart rate)\s*[:=]?\s*(\d{2,3})", lowered)
+    hr_match = re.search(r"\b(?:hr|pulse|heart rate)\s*[:=]?\s*(\d{2,3})\b", lowered)
     if hr_match:
         try:
             vitals["hr"] = int(hr_match.group(1))
@@ -671,7 +678,7 @@ def extract_vitals_from_text(text: str) -> Dict[str, Any]:
             pass
 
     # Respiratory rate: e.g. rr 28, resp rate 24, rr: 32
-    rr_match = re.search(r"(?:rr|resp(?:iratory)? rate)\s*[:=]?\s*(\d{1,2})", lowered)
+    rr_match = re.search(r"\b(?:rr|resp(?:iratory)? rate)\s*[:=]?\s*(\d{1,2})\b", lowered)
     if rr_match:
         try:
             vitals["rr"] = int(rr_match.group(1))
@@ -679,7 +686,7 @@ def extract_vitals_from_text(text: str) -> Dict[str, Any]:
             pass
 
     # SpO2 / Oxygen Saturation: e.g. spo2 91%, o2 sat 90%, oxygen 89%, spo2: 94
-    spo2_match = re.search(r"(?:spo2|o2 sat(?:uration)?|pulse ox|oxygen)\s*[:=]?\s*(\d{2,3})\s*%?", lowered)
+    spo2_match = re.search(r"\b(?:spo2|o2 sat(?:uration)?|pulse ox|oxygen)\s*[:=]?\s*(\d{2,3})\s*%?", lowered)
     if spo2_match:
         try:
             val = int(spo2_match.group(1))
@@ -688,13 +695,16 @@ def extract_vitals_from_text(text: str) -> Dict[str, Any]:
         except (ValueError, TypeError):
             pass
 
-    # Temperature: e.g. temp 101.4, temp: 38.5, temperature 102 f
-    temp_match = re.search(r"(?:temp(?:erature)?)\s*[:=]?\s*(\d{2,3}(?:\.\d)?)", lowered)
+    # Temperature: normalize °F/°C to °C via single canonical helper
+    temp_match = re.search(
+        r"\b(?:temp(?:erature)?)\s*[:=]?\s*(\d{2,3}(?:\.\d)?)\s*(?:°?\s*([cf]|fahrenheit|celsius)\b)?",
+        lowered,
+    )
     if temp_match:
-        try:
-            vitals["temp"] = float(temp_match.group(1))
-        except (ValueError, TypeError):
-            pass
+        temp_c = normalize_temperature_c(temp_match.group(1), temp_match.group(2))
+        if temp_c is not None:
+            vitals["temp"] = temp_c
+            vitals["temp_unit"] = "C"
 
     return vitals
 
@@ -1922,11 +1932,11 @@ def _check_esi_1_fast_path(
     reasons: List[str] = []
     vital_triggers: List[str] = []
 
-    # 1. Critical Physiological Vitals Danger Zones
+    # 1. Critical Physiological Vitals Danger Zones (shared ESI_1_THRESHOLDS)
     spo2 = combined_vitals.get("spo2")
     if spo2 is not None:
         try:
-            if float(spo2) < 90:
+            if float(spo2) < ESI_1_THRESHOLDS["spo2_lt"]:
                 reasons.append(f"Critical hypoxia (SpO2 {spo2}% < 90%) requiring immediate resuscitation intervention")
                 vital_triggers.append(f"Critical Hypoxia: SpO2 {spo2}% (<90%)")
                 return True, reasons, vital_triggers, combined_vitals
@@ -1936,9 +1946,9 @@ def _check_esi_1_fast_path(
     hr = combined_vitals.get("hr")
     if hr is not None:
         try:
-            if float(hr) < 40:
-                reasons.append(f"Profound life-threatening bradycardia (HR {hr} bpm < 40)")
-                vital_triggers.append(f"Profound Bradycardia: HR {hr} bpm (<40)")
+            if float(hr) < ESI_1_THRESHOLDS["hr_lt"]:
+                reasons.append(f"Profound life-threatening bradycardia (HR {hr} bpm < 35)")
+                vital_triggers.append(f"Profound Bradycardia: HR {hr} bpm (<35)")
                 return True, reasons, vital_triggers, combined_vitals
         except (ValueError, TypeError):
             pass
@@ -1946,16 +1956,16 @@ def _check_esi_1_fast_path(
     sbp = combined_vitals.get("sbp")
     if sbp is not None:
         try:
-            if 0 < float(sbp) < 80:
-                reasons.append(f"Profound decompensated shock (SBP {sbp} mmHg < 80)")
-                vital_triggers.append(f"Decompensated Shock: SBP {sbp} mmHg (<80)")
+            if 0 < float(sbp) < ESI_1_THRESHOLDS["sbp_lt"]:
+                reasons.append(f"Profound decompensated shock (SBP {sbp} mmHg < 70)")
+                vital_triggers.append(f"Decompensated Shock: SBP {sbp} mmHg (<70)")
                 return True, reasons, vital_triggers, combined_vitals
         except (ValueError, TypeError):
             pass
 
     if hr is not None and sbp is not None:
         try:
-            if float(hr) > 140 and 0 < float(sbp) < 90:
+            if float(hr) > ESI_1_THRESHOLDS["shock_hr_gt"] and 0 < float(sbp) < ESI_1_THRESHOLDS["shock_sbp_lt"]:
                 reasons.append(f"Unstable cardiogenic/distributive collapse: HR {hr} > 140 with SBP {sbp} < 90 mmHg")
                 vital_triggers.append(f"Unstable Tachycardia with Hypotension: HR {hr}, SBP {sbp}")
                 return True, reasons, vital_triggers, combined_vitals
@@ -1965,43 +1975,24 @@ def _check_esi_1_fast_path(
     gcs = combined_vitals.get("gcs")
     if gcs is not None:
         try:
-            if float(gcs) <= 8:
+            if float(gcs) <= ESI_1_THRESHOLDS["gcs_lte"]:
                 reasons.append(f"Profound neurological depression (GCS {gcs} <= 8) with unprotected airway")
                 vital_triggers.append(f"Severe Coma: GCS {gcs} (<=8)")
                 return True, reasons, vital_triggers, combined_vitals
         except (ValueError, TypeError):
             pass
 
-    # 2. Resuscitation Keywords
-    resuscitation_keywords = [
-        "cardiac arrest",
-        "respiratory arrest",
-        "unresponsive",
-        "unconscious",
-        "loss of consciousness",
-        "pulseless",
-        "apnea",
-        "agonal",
+    # 2. Resuscitation Keywords (shared RESUSCITATION_PATTERNS + word-boundary matching)
+    extra_resus_keywords = (
         "anaphylaxis",
-        "anaphylactic shock",
-        "severe hypoglycemia",
-        "glucometer reading 'low'",
-        "glucometer reading low",
-        "exsanguinating",
-        "arterial bleed",
-        "uncontrolled bleeding",
-        "tension pneumothorax",
-        "tracheal deviation",
         "hyperkalemia",
         "wide complex",
         "decerebrate",
         "decorticate",
-        "comatose",
-        "coma",
         "no response to noxious stimuli",
-    ]
-    for kw in resuscitation_keywords:
-        if kw in raw_text and not _is_negated(kw, raw_text, []):
+    )
+    for kw in tuple(RESUSCITATION_PATTERNS) + extra_resus_keywords:
+        if keyword_in_text(kw, raw_text) and not rules_is_negated(kw, raw_text, None):
             reasons.append(f"Critical presentation requiring immediate resuscitation: {kw}")
             vital_triggers.append(f"Resuscitation Trigger: {kw}")
             return True, reasons, vital_triggers, combined_vitals

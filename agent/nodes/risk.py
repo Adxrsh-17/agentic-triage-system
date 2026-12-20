@@ -78,7 +78,11 @@ def run_hybrid_risk(
     if mode not in ("rules", "llm", "hybrid"):
         mode = "hybrid"
 
-    # 1. Deterministic safety floor (always computed)
+    # Restrict unsafe LLM-only bypass strictly to explicit eval runs.
+    if mode == "llm" and os.environ.get("ALLOW_UNSAFE_LLM_ONLY_EVAL") != "1":
+        mode = "hybrid"
+
+    # 1. Deterministic safety floor (always computed from raw text only)
     rule_result = rule_risk(
         text=chief_complaint,
         intake=intake,
@@ -92,7 +96,14 @@ def run_hybrid_risk(
     # 2. LLM assessment
     llm_result = _llm_assess_risk(intake=intake, vitals=vitals, memory_context=memory_context)
     if llm_result is None:
-        return rule_result
+        # Degrade transparently to the deterministic safety floor.
+        return rule_result.model_copy(
+            update={
+                "source": "rules",
+                "rule_level": rule_result.level,
+                "rationale": f"[Degraded: LLM unavailable] {rule_result.rationale}",
+            }
+        )
 
     if mode == "llm":
         return llm_result

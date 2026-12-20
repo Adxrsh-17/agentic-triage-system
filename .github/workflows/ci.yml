@@ -38,6 +38,13 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       continue-on-error: true
 
+    - name: Run Phase 0 Safety & MCP Tests
+      env:
+        TRIAGE_MODE: rules
+        OFFLINE_MODE: "1"
+      run: |
+        pytest tests/test_phase0_safety.py tests/mcp/ -v -q --tb=short
+
     - name: Test with pytest
       env:
         TRIAGE_MODE: rules

@@ -1,0 +1,11 @@
+FROM python:3.12-slim
+
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt "mcp>=2.0.0"
+
+COPY agent/ ./agent/
+COPY mcp_servers/ ./mcp_servers/
+
+ENV PYTHONPATH=/app
+ENV PYTHONUNBUFFERED=1
