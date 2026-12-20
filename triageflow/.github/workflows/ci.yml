@@ -1,0 +1,60 @@
+name: TriageFlow Production CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-test-and-eval:
+    name: Backend PyTest & Clinical Safety Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e packages/triage_core
+          pip install -r apps/api/requirements.txt
+
+      - name: Run PyTest Test Suites
+        env:
+          PYTHONPATH: ".:packages/triage_core:apps/api"
+        run: |
+          python -m pytest packages/triage_core/tests apps/api/tests tests -v
+
+      - name: Run Dev and Holdout Clinical Regression Gate (100% Emergency Recall)
+        env:
+          PYTHONPATH: ".:packages/triage_core:apps/api"
+        run: |
+          python eval/evaluate_benchmarks.py
+
+  frontend-build:
+    name: Next.js TypeScript & Production Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: "npm"
+          cache-dependency-path: apps/web/package.json
+
+      - name: Install NPM Packages
+        run: npm ci
+
+      - name: Next.js Type Check & Build
+        run: npm run build

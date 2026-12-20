@@ -1,0 +1,39 @@
+services:
+  triage-rules:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.mcp-base
+    command: ["python", "-m", "mcp_servers.triage_rules.server"]
+    environment:
+      MCP_TRANSPORT: streamable-http
+    # Deliberately NO env_file and NO secrets
+    networks:
+      - mcp-internal
+
+  triage-handoff:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.mcp-base
+    command: ["python", "-m", "mcp_servers.triage_handoff.server"]
+    environment:
+      MCP_TRANSPORT: streamable-http
+    env_file:
+      - ../configs/env.handoff.example
+    networks:
+      - mcp-internal
+
+  triage-context:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.mcp-base
+    command: ["python", "-m", "mcp_servers.triage_context.server"]
+    environment:
+      MCP_TRANSPORT: streamable-http
+    env_file:
+      - ../configs/env.context.example
+    networks:
+      - mcp-internal
+
+networks:
+  mcp-internal:
+    internal: true

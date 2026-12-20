@@ -1,0 +1,80 @@
+version: "3.9"
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: triageflow-postgres
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-triageflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-triageflow_secure_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-triageflow}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U triageflow -d triageflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: triageflow-redis
+    restart: always
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.api
+    container_name: triageflow-api
+    restart: always
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://triageflow:triageflow_secure_pass@db:5432/triageflow
+      - REDIS_URL=redis://redis:6379/0
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-insecure-dev-secret-key-change-in-production-1234567890}
+      - FERNET_KEY=${FERNET_KEY:-uXl_R7PZk8Q9wKz0bNvJ3T5uXl_R7PZk8Q9wKz0bNvI=}
+      - GROQ_API_KEY=${GROQ_API_KEY}
+      - TRIAGE_MODE=${TRIAGE_MODE:-hybrid}
+      - DEGRADED_MODE=${DEGRADED_MODE:-false}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: uvicorn apps.api.src.main:app --host 0.0.0.0 --port 8000 --reload
+
+  worker:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.api
+    container_name: triageflow-worker
+    restart: always
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://triageflow:triageflow_secure_pass@db:5432/triageflow
+      - REDIS_URL=redis://redis:6379/0
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-insecure-dev-secret-key-change-in-production-1234567890}
+      - FERNET_KEY=${FERNET_KEY:-uXl_R7PZk8Q9wKz0bNvJ3T5uXl_R7PZk8Q9wKz0bNvI=}
+      - GROQ_API_KEY=${GROQ_API_KEY}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: arq apps.api.src.worker.WorkerSettings
+
+volumes:
+  postgres_data:
+  redis_data:

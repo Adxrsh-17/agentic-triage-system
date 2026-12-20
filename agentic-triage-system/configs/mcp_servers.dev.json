@@ -1,0 +1,24 @@
+{
+  "version": "1.0",
+  "transport": "stdio",
+  "servers": {
+    "triage-rules": {
+      "module": "mcp_servers.triage_rules.server",
+      "required_scopes": ["rules:read"],
+      "secrets": [],
+      "failure_policy": "fail_closed_emergency_review"
+    },
+    "triage-handoff": {
+      "module": "mcp_servers.triage_handoff.server",
+      "required_scopes": ["audit:append", "handoff:write"],
+      "secrets": ["AUDIT_LOG_PATH"],
+      "failure_policy": "block_release"
+    },
+    "triage-context": {
+      "module": "mcp_servers.triage_context.server",
+      "required_scopes": ["context:read", "memory:read"],
+      "secrets": ["INFERMEDICA_APP_ID", "INFERMEDICA_APP_KEY", "PINECONE_API_KEY"],
+      "failure_policy": "degrade_gracefully"
+    }
+  }
+}
