@@ -200,7 +200,7 @@ class PineconePatientMemory:
         self.api_key = os.getenv("PINECONE_API_KEY", "").strip()
         self.index_name = os.getenv("PINECONE_INDEX_NAME", "healthcare-triage").strip()
         self.host = os.getenv("PINECONE_HOST", "").strip()
-        self.dimension = int(os.getenv("PINECONE_DIMENSION", "64"))
+        self.dimension = int(os.getenv("PINECONE_DIMENSION", "384"))
         self.cloud = os.getenv("PINECONE_CLOUD", "aws").strip()
         self.region = os.getenv("PINECONE_REGION", "us-east-1").strip()
         self._client = None

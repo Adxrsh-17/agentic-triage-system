@@ -8,8 +8,9 @@ persistent sessions amortize subprocess startup.
 
 | Backend | Runs | p50 (ms) | p95 (ms) | Mean (ms) |
 |:---|:---:|:---:|:---:|:---:|
-| `local` (in-process) | 50 | 0.90 | 1.69 | 2.35 |
-| `stdio` (cold subprocess) | 5 | 7114.41 | 9797.23 | 7456.92 |
+| `local` (in-process) | 50 | 1.73 | 2.19 | 3.58 |
+| `stdio` (warm persistent session) | 50 | 4.01 | 5.58 | 4.25 |
+| `stdio` (cold subprocess) | 5 | 5154.05 | 5523.90 | 5176.80 |
 
 ## Tool Schema Footprint
 

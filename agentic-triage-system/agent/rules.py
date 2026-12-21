@@ -77,7 +77,10 @@ def keyword_in_text(keyword: str, text: str) -> bool:
         window_start = max(0, m.start() - 25)
         window_end = min(len(text), m.end() + 25)
         window = text[window_start:window_end].lower()
-        if not any(ex in window for ex in exclusions):
+        if not any(
+            re.search(rf"(?<![a-z0-9]){re.escape(ex)}(?![a-z0-9])", window, re.IGNORECASE)
+            for ex in exclusions
+        ):
             return True
     return False
 
@@ -95,6 +98,10 @@ RED_FLAG_PATTERNS: List[str] = [
     "sudden weakness",
     "seizure",
     "seizures",
+    "seizing",
+    "convulsion",
+    "convulsions",
+    "convulsing",
     "suicidal thoughts",
     "thunderclap headache",
     "worst headache of life",
@@ -105,6 +112,7 @@ RED_FLAG_PATTERNS: List[str] = [
     "one-sided weakness",
     "hemiparesis",
     "cyanosis",
+    "cyanotic",
     "blue lips",
     "stridor",
     "inspiratory stridor",
@@ -112,12 +120,24 @@ RED_FLAG_PATTERNS: List[str] = [
     "coughing blood",
     "hematemesis",
     "vomiting blood",
+    "vomited blood",
     "anaphylaxis",
     "loss of consciousness",
     "unconscious",
     "unresponsive",
+    "not responding",
+    "not responded",
     "comatose",
     "coma",
+    "apnea",
+    "apneic",
+    "dolor en el pecho",
+    "dolor de pecho",
+    "dolor toracico",
+    "dolor torácico",
+    "falta de aire",
+    "no respira",
+    "paro respiratorio",
     "antifreeze",
     "ethylene glycol",
     "overdose",
@@ -159,11 +179,16 @@ RESUSCITATION_PATTERNS: List[str] = [
     "loss of consciousness",
     "unconscious",
     "unresponsive",
+    "not responding",
+    "not responded",
     "comatose",
     "coma",
     "cardiac arrest",
     "respiratory arrest",
     "apnea",
+    "apneic",
+    "no respira",
+    "paro respiratorio",
     "pulseless",
     "agonal",
     "anaphylactic shock",
@@ -273,21 +298,51 @@ URGENT_TIER_RULES: Dict[str, List[str]] = {
 # ── NegEx Scope Resolution ───────────────────────────────────────────────────
 
 _NEG_CUES = r"(?:denies|deny|denied|no|not|without|negative\s+for|rules?\s+out|ruled\s+out|not\s+experiencing|zero)"
-_CLAUSE_SPLIT_RE = re.compile(r"[.;!?]|\b(?:but|however|except|although|yet|now|then)\b", re.IGNORECASE)
-_UNRELATED_NEG_PHRASE_RE = re.compile(
-    r"\b(?:has\s+not|have\s+not|had\s+not|not|never|no\s+longer)\s+"
-    r"(?:eaten|eating|slept|sleeping|drunk|drinking|taken|taking|urinated|voided|been\s+able\s+to)\b",
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[.;!?]|\b(?:but|however|except|although|yet|now|then|presenting\s+with|complaining\s+of|found\s+to\s+have|causing|leading\s+to|resulting\s+in)\b",
+    re.IGNORECASE,
+)
+_PSEUDO_NEG_RE = re.compile(
+    r"\b(?:(?:has\s+not|have\s+not|had\s+not|not|never|no\s+longer)\s+"
+    r"(?:eaten|eating|slept|sleeping|drunk|drinking|taken|taking|urinated|voided|been\s+able\s+to|responded|responding)"
+    r"|not\s+only|not\s+necessarily|no\s+improvement|without\s+improvement|no\s+relief|without\s+relief)\b",
+    re.IGNORECASE,
+)
+_HISTORY_PRE_RE = re.compile(
+    r"\b(?:history\s+of|hx\s+of|past\s+medical\s+history\s+of|pmh\s+of|prior|previous)\s+(?:[a-zA-Z0-9_,'-]+\s+){0,4}$",
+    re.IGNORECASE,
+)
+_HISTORY_TIME_AGO_RE = re.compile(
+    r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|several|many)\s+(?:years?|yrs?|months?|mos?)\s+ago\b",
     re.IGNORECASE,
 )
 
+ROUTINE_SINGLE_RESOURCE_PATTERNS: List[str] = [
+    "sprain",
+    "minor cut",
+    "superficial",
+    "earache",
+    "ear pain",
+    "sore throat",
+    "rash",
+    "conjunctivitis",
+    "pink eye",
+    "mild cough",
+    "toothache",
+    "insect bite",
+    "urinary frequency",
+]
+
 
 def is_negated(keyword: str, text: str, pertinent_negatives: Optional[List[str]] = None) -> bool:
-    """Evaluate whether a clinical symptom or red flag is explicitly negated in raw text.
+    """Evaluate whether a clinical symptom or red flag is explicitly negated or historical in raw text.
 
     Uses clause-scoped NegEx matching:
-    - Splits text on sentence/adversative boundaries ('.', ';', 'but', 'however', 'now', 'then')
-      so 'no SOB earlier, now severe SOB' does NOT suppress the affirmative second clause.
-    - Strips unrelated lifestyle negations like 'has not eaten' so they cannot negate 'seizure'.
+    - Splits text on sentence/adversative/termination boundaries so earlier negations do not
+      suppress affirmative findings in subsequent clauses.
+    - Strips NegEx pseudo-negations (e.g., 'has not eaten', 'not responded', 'not only')
+      so they cannot falsely negate downstream red flags.
+    - Suppresses isolated historical mentions (e.g., 'history of stroke two years ago').
     - Accepts pertinent_negatives for backward compatibility, though callers enforcing the
       safety floor should pass pertinent_negatives=None so LLM output cannot suppress red flags.
     """
@@ -304,20 +359,19 @@ def is_negated(keyword: str, text: str, pertinent_negatives: Optional[List[str]]
     found_affirmative = False
 
     for clause in _CLAUSE_SPLIT_RE.split(text):
-        cleaned = _UNRELATED_NEG_PHRASE_RE.sub(" ", clause)
+        cleaned = _PSEUDO_NEG_RE.sub(" ", clause)
         for m in kw_re.finditer(cleaned):
             found_any_match = True
             prefix = cleaned[: m.start()]
-            # Check for preceding negation cue within the last 5 words of the same clause
+            suffix = cleaned[m.end() :]
             neg_pattern = rf"\b{_NEG_CUES}\s+(?:[a-zA-Z0-9_,'-]+\s+){{0,5}}$"
             post_pattern = (
                 rf"^\s+(?:has\s+)?(?:resolved|subsided|gone|disappeared|stopped|cleared)\b"
             )
-            suffix = cleaned[m.end() :]
-            # Also exclude temporal/historical negation like "no history of X" only if in same clause
             is_pre_neg = bool(re.search(neg_pattern, prefix, re.IGNORECASE))
             is_post_neg = bool(re.search(post_pattern, suffix, re.IGNORECASE))
-            if not (is_pre_neg or is_post_neg):
+            is_hist = bool(_HISTORY_PRE_RE.search(prefix) or _HISTORY_TIME_AGO_RE.search(clause))
+            if not (is_pre_neg or is_post_neg or is_hist):
                 found_affirmative = True
                 break
         if found_affirmative:
@@ -592,7 +646,10 @@ def rule_risk(
     # 3. High-Risk Special Populations (Emergency ESI 2)
     # 3a. Oncology / Immunocompromised with fever or chills
     is_oncology = any(keyword_in_text(w, lowered) for w in ["chemotherapy", "lymphoma", "leukemia", "immunocompromised"]) or "neutropen" in lowered
-    has_fever_symptom = any(keyword_in_text(w, lowered) for w in ["fever", "chills", "rigors"])
+    has_fever_symptom = any(
+        keyword_in_text(w, lowered) and not is_negated(w, lowered, None)
+        for w in ["fever", "chills", "rigors"]
+    )
     temp_val = vitals.get("temp") if vitals else None
     temp_unit = vitals.get("temp_unit") if (vitals and isinstance(vitals.get("temp_unit"), str)) else None
     temp_num = normalize_temperature_c(temp_val, temp_unit)
@@ -672,6 +729,24 @@ def rule_risk(
         )
 
     # 7. Routine (ESI 4-5)
+    mild_matches: List[str] = []
+    if not routine_suppression:
+        for mp in ROUTINE_SINGLE_RESOURCE_PATTERNS:
+            if keyword_in_text(mp, lowered) and not is_negated(mp, lowered, None):
+                mild_matches.append(mp)
+
+    if mild_matches or (intake and intake.severity_hint == "mild"):
+        return RiskResult(
+            level=RiskLevel.ROUTINE,
+            esi_level=4,
+            score=0.25,
+            red_flags=[],
+            vital_triggers=[],
+            rationale=f"Routine single-resource presentation: {', '.join(mild_matches) if mild_matches else 'Mild symptoms'}",
+            source="rules",
+            hitl_required=False,
+        )
+
     return RiskResult(
         level=RiskLevel.ROUTINE,
         esi_level=5,

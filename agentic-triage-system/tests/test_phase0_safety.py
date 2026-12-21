@@ -170,14 +170,65 @@ class TestAuditChainAndFHIR:
         assert any("crushing chest pain" in t for t in cond_texts)
 
 
+from agent.rules import (
+    RED_FLAG_PATTERNS,
+    RESUSCITATION_PATTERNS,
+    URGENT_PATTERNS,
+    rule_risk,
+)
+
+_CORPUS_PHRASES = list(dict.fromkeys(RESUSCITATION_PATTERNS + RED_FLAG_PATTERNS + URGENT_PATTERNS))
+_COMPLAINT_STRATEGY = st.one_of(
+    st.text(min_size=1, max_size=200),
+    st.sampled_from(_CORPUS_PHRASES),
+    st.tuples(
+        st.sampled_from(["", "no ", "denies ", "history of ", "has not responded to voice, ", "apnea, unsure of dosage, "]),
+        st.sampled_from(_CORPUS_PHRASES),
+        st.sampled_from(["", ", but now severe shortness of breath", " two years ago", ", mother unsure of dosage"]),
+    ).map(lambda parts: "".join(parts)),
+)
+
+
+class TestRuleSafetyProbes:
+    def test_osa_exclusion_does_not_suppress_apnea_in_dosage(self):
+        res = rule_risk("apnea, mother unsure of dosage", age=2)
+        assert res.level == RiskLevel.EMERGENCY
+        assert res.esi_level == 1
+
+    def test_pseudo_negation_not_responded_does_not_suppress_unresponsive(self):
+        res = rule_risk("has not responded to voice, unresponsive")
+        assert res.level == RiskLevel.EMERGENCY
+        assert res.esi_level == 1
+
+    def test_morphological_variants_and_spanish_chest_pain(self):
+        assert rule_risk("cyanotic and apneic").esi_level == 1
+        assert rule_risk("child is seizing", age=5).esi_level == 2
+        assert rule_risk("vomited blood").esi_level == 2
+        assert rule_risk("dolor en el pecho").esi_level == 2
+
+    def test_over_triage_historical_and_negated_oncology_fever(self):
+        hist_res = rule_risk("History of stroke two years ago, medication refill")
+        assert hist_res.level == RiskLevel.ROUTINE
+        assert hist_res.esi_level == 5
+
+        chemo_res = rule_risk("Chemotherapy patient, denies fever")
+        assert chemo_res.level == RiskLevel.ROUTINE
+        assert chemo_res.esi_level == 5
+
+    def test_routine_single_resource_returns_esi_4(self):
+        res = rule_risk("minor ankle sprain after walking")
+        assert res.level == RiskLevel.ROUTINE
+        assert res.esi_level == 4
+
+
 @given(
-    complaint=st.text(min_size=1, max_size=200),
+    complaint=_COMPLAINT_STRATEGY,
     llm_level=st.sampled_from([RiskLevel.ROUTINE, RiskLevel.URGENT, RiskLevel.EMERGENCY]),
     age=st.integers(min_value=0, max_value=120),
 )
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=120, deadline=None)
 def test_property_final_level_never_below_rules_floor(complaint: str, llm_level: RiskLevel, age: int):
-    """Invariant: final_level >= rule_level for arbitrary complaints, ages, and LLM outputs."""
+    """Invariant: final_level >= rule_level across keyword corpus, negation templates, and arbitrary text."""
     intake = IntakeResult(symptoms=[], age=age)
     rule_res = rule_risk(text=complaint, intake=intake, age=age)
     mock_llm = RiskResult(

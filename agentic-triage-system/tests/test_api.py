@@ -229,6 +229,61 @@ class TestFastAPITriageService(unittest.TestCase):
         self.assertIn("concordance_rate_pct", analytics_data)
         self.assertIn("total_encounters", analytics_data)
 
+    # ── Test 9: Server-Side review_id & Mandatory Override Reason ────────────
+
+    def test_server_side_review_id_and_mandatory_override_reason(self):
+        """POST /v1/triage/review supports server-side review_id and requires nurse_override_reason."""
+        initial_res = self.client.post(
+            "/v1/triage",
+            json={
+                "chief_complaint": "Severe crushing retrosternal chest pain radiating to left arm",
+                "user_id": "api_review_id_01",
+                "age": 58,
+                "sex": "male",
+                "vitals": {"hr": 105, "sbp": 155, "dbp": 92, "spo2": 96, "rr": 20},
+            },
+        )
+        self.assertEqual(initial_res.status_code, 200)
+        review_id = initial_res.json().get("review_id")
+        self.assertIsNotNone(review_id)
+
+        # Missing nurse_override_reason must fail with 422
+        bad_override = self.client.post(
+            "/v1/triage/review",
+            json={
+                "user_id": "api_review_id_01",
+                "review_id": review_id,
+                "approval_decision": "overridden",
+                "nurse_override_esi": 1,
+            },
+        )
+        self.assertEqual(bad_override.status_code, 422)
+
+        # Valid approval using server-side review_id
+        good_res = self.client.post(
+            "/v1/triage/review",
+            json={
+                "user_id": "api_review_id_01",
+                "review_id": review_id,
+                "approval_decision": "approved",
+            },
+        )
+        self.assertEqual(good_res.status_code, 200)
+        self.assertFalse(good_res.json()["awaiting_human_review"])
+
+    # ── Test 10: API Key Auth When TRIAGE_API_KEY Is Set ─────────────────────
+
+    def test_api_key_auth_when_configured(self):
+        """Protected endpoints return 401 without valid key when TRIAGE_API_KEY is set."""
+        import os
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {"TRIAGE_API_KEY": "secret-test-key"}):
+            unauth = self.client.get("/v1/audit/logs")
+            self.assertEqual(unauth.status_code, 401)
+            auth = self.client.get("/v1/audit/logs", headers={"X-API-Key": "secret-test-key"})
+            self.assertEqual(auth.status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

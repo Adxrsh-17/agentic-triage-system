@@ -9,11 +9,13 @@ Provides RESTful HTTP APIs for:
 """
 
 from datetime import datetime, timezone
+import hmac
 import os
 import time
 from typing import Any, Dict, List, Optional
+import uuid
 
-from fastapi import FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -34,16 +36,41 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
+_raw_origins = os.getenv(
+    "ALLOWED_ORIGINS",
+    "http://localhost:3000,http://localhost:8501,http://127.0.0.1:3000,http://127.0.0.1:8501",
+)
+_allowed_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_allowed_origins,
+    allow_credentials=("*" not in _allowed_origins),
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
 
-# Global multi-agent singleton
+# Global multi-agent singleton and server-side HITL pending state store
 _multi_agent: Optional[MultiAgentSystem] = None
+_PENDING_STATES: Dict[str, Dict[str, Any]] = {}
+
+
+def verify_api_key(
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+) -> None:
+    """Enforce Bearer / X-API-Key auth when TRIAGE_API_KEY is configured."""
+    expected = os.getenv("TRIAGE_API_KEY", "").strip()
+    if not expected:
+        return
+    token = (x_api_key or "").strip()
+    if not token and authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    if not token or not hmac.compare_digest(token, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing API key.",
+        )
 
 
 def get_agent() -> MultiAgentSystem:
@@ -62,7 +89,7 @@ class TriageRequest(BaseModel):
         description="Patient primary clinical narrative, symptoms, or emergency dispatcher notes.",
         examples=["45yo female with severe substernal chest pressure radiating to jaw, diaphoresis, onset 30 mins ago."],
     )
-    user_id: Optional[str] = Field("default_patient", description="Unique patient encounter identifier.")
+    user_id: str = Field(..., min_length=1, description="Unique patient encounter identifier.")
     age: Optional[int] = Field(30, ge=0, le=125, description="Patient age in years.")
     sex: Optional[str] = Field("unknown", description="Biological sex (male, female, other, unknown).")
     vitals: Optional[Dict[str, Any]] = Field(
@@ -97,20 +124,22 @@ class TriageResponse(BaseModel):
     resource_count: int = Field(0, description="Count of distinct clinical resource categories predicted.")
     sbar_note: Optional[str] = Field(None, description="Structured SBAR clinical handoff note.")
     fhir_bundle: Optional[Dict[str, Any]] = Field(None, description="HL7 FHIR R4 Transaction Bundle.")
+    review_id: Optional[str] = Field(None, description="Server-side identifier for suspended HITL review state.")
     pending_state: Optional[Dict[str, Any]] = Field(None, description="Suspended pipeline state payload for HITL approval flow.")
     latency_ms: float = Field(..., description="End-to-end processing latency in milliseconds.")
 
 
 class ReviewRequest(BaseModel):
-    user_id: str = Field(..., description="Patient encounter identifier.")
-    pending_state: Dict[str, Any] = Field(..., description="Suspended triage state awaiting review.")
+    user_id: str = Field(..., min_length=1, description="Patient encounter identifier.")
+    review_id: Optional[str] = Field(None, description="Server-side review ID returned by /v1/triage.")
+    pending_state: Optional[Dict[str, Any]] = Field(None, description="Legacy suspended triage state (deprecated; prefer review_id).")
     approval_decision: str = Field(
         ...,
         description="'approved' to confirm AI recommendation, 'overridden' for nurse clinical override.",
     )
     approval_note: Optional[str] = Field(None, description="Clinical commentary or notes.")
     nurse_override_esi: Optional[int] = Field(None, ge=1, le=5, description="Overriding ESI level (1-5).")
-    nurse_override_reason: Optional[str] = Field(None, description="Clinical justification for overriding AI recommendation.")
+    nurse_override_reason: Optional[str] = Field(None, description="Mandatory clinical justification when overriding AI recommendation.")
 
 
 class PaginatedAuditLogs(BaseModel):
@@ -129,13 +158,16 @@ class PaginatedAuditLogs(BaseModel):
     summary="Execute Clinical Triage Assessment",
     description="Processes clinical presentation through LangGraph multi-agent consensus or sub-millisecond ESI 1 fast-path.",
 )
-def execute_triage(request: TriageRequest) -> TriageResponse:
+def execute_triage(
+    request: TriageRequest,
+    _: None = Depends(verify_api_key),
+) -> TriageResponse:
     agent = get_agent()
     t0 = time.perf_counter()
 
     result = agent.process(
         user_input=request.chief_complaint,
-        user_id=request.user_id or "default_patient",
+        user_id=request.user_id,
         age=request.age if request.age is not None else 30,
         sex=request.sex or "unknown",
         vitals=request.vitals or {},
@@ -148,7 +180,7 @@ def execute_triage(request: TriageRequest) -> TriageResponse:
     if not result.get("awaiting_human_review"):
         audit = get_audit_logger()
         audit.log_encounter(
-            patient_id=request.user_id or "default_patient",
+            patient_id=request.user_id,
             chief_complaint=request.chief_complaint,
             symptoms=result.get("symptoms", []),
             vitals=request.vitals or {},
@@ -162,8 +194,14 @@ def execute_triage(request: TriageRequest) -> TriageResponse:
             fhir_bundle_id=result.get("fhir_bundle", {}).get("id") if result.get("fhir_bundle") else None,
         )
 
+    review_id: Optional[str] = None
+    pending_state = result.get("pending_state")
+    if result.get("awaiting_human_review") and isinstance(pending_state, dict):
+        review_id = str(uuid.uuid4())
+        _PENDING_STATES[review_id] = pending_state
+
     return TriageResponse(
-        user_id=result.get("user_id", request.user_id or "default_patient"),
+        user_id=result.get("user_id", request.user_id),
         esi_level=int(result.get("esi_level", 5)),
         risk_level=result.get("risk_level", "LOW"),
         esi_rationale=result.get("esi_rationale", "Routine triage assessment"),
@@ -178,7 +216,8 @@ def execute_triage(request: TriageRequest) -> TriageResponse:
         resource_count=int(result.get("resource_count", 0)),
         sbar_note=result.get("sbar_note"),
         fhir_bundle=result.get("fhir_bundle"),
-        pending_state=result.get("pending_state"),
+        review_id=review_id,
+        pending_state=pending_state,
         latency_ms=round(latency_ms, 2),
     )
 
@@ -190,11 +229,42 @@ def execute_triage(request: TriageRequest) -> TriageResponse:
     summary="Submit Nurse HITL Review or Acuity Override",
     description="Resumes suspended triage execution after nurse sign-off or registers a calibrated clinical override.",
 )
-def review_triage(request: ReviewRequest) -> TriageResponse:
-    if request.approval_decision == "overridden" and request.nurse_override_esi is None:
+def review_triage(
+    request: ReviewRequest,
+    _: None = Depends(verify_api_key),
+) -> TriageResponse:
+    if request.approval_decision == "overridden":
+        if request.nurse_override_esi is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="nurse_override_esi is required when approval_decision is 'overridden'",
+            )
+        if not (request.nurse_override_reason or "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="nurse_override_reason is required when approval_decision is 'overridden'",
+            )
+
+    resolved_state: Optional[Dict[str, Any]] = None
+    if request.review_id:
+        resolved_state = _PENDING_STATES.pop(request.review_id, None)
+        if resolved_state is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Unknown or already finalized review_id",
+            )
+    elif request.pending_state is not None:
+        resolved_state = request.pending_state
+    else:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="nurse_override_esi is required when approval_decision is 'overridden'",
+            detail="Either review_id or pending_state is required",
+        )
+
+    if resolved_state.get("user_id") and resolved_state.get("user_id") != request.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="review_id / pending_state does not belong to the specified user_id",
         )
 
     agent = get_agent()
@@ -202,7 +272,7 @@ def review_triage(request: ReviewRequest) -> TriageResponse:
 
     result = agent.process(
         user_id=request.user_id,
-        pending_state=request.pending_state,
+        pending_state=resolved_state,
         approval_decision=request.approval_decision,
         approval_note=request.approval_note,
         nurse_override_esi=request.nurse_override_esi,
@@ -226,6 +296,7 @@ def review_triage(request: ReviewRequest) -> TriageResponse:
         resource_count=int(result.get("resource_count", 0)),
         sbar_note=result.get("sbar_note"),
         fhir_bundle=result.get("fhir_bundle"),
+        review_id=None,
         pending_state=result.get("pending_state"),
         latency_ms=round(latency_ms, 2),
     )
@@ -241,6 +312,7 @@ def review_triage(request: ReviewRequest) -> TriageResponse:
 def get_audit_logs(
     limit: int = Query(default=20, ge=1, le=100, description="Max encounters to return"),
     offset: int = Query(default=0, ge=0, description="Encounter offset"),
+    _: None = Depends(verify_api_key),
 ) -> PaginatedAuditLogs:
     audit = get_audit_logger()
     all_encounters = audit.get_encounters()
@@ -261,7 +333,7 @@ def get_audit_logs(
     summary="Get Concordance and Acuity Analytics",
     description="Computes concordance rates, override frequencies, and ESI distribution across all encounters.",
 )
-def get_audit_analytics() -> Dict[str, Any]:
+def get_audit_analytics(_: None = Depends(verify_api_key)) -> Dict[str, Any]:
     audit = get_audit_logger()
     return audit.get_analytics()
 

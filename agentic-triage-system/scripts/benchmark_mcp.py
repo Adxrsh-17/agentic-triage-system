@@ -13,7 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from agent.mcp.registry import TriageMCPClient
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from agent.mcp.registry import REPO_ROOT, TriageMCPClient
+from mcp_servers._shared.contracts import generate_traceparent
 from mcp_servers.triage_context.server import mcp as context_mcp
 from mcp_servers.triage_handoff.server import mcp as handoff_mcp
 from mcp_servers.triage_rules.server import mcp as rules_mcp
@@ -27,9 +31,45 @@ def percentile(values: list[float], pct: float) -> float:
     return ordered[idx]
 
 
+async def benchmark_warm_stdio(complaint: str, vitals: dict, runs: int = 50) -> list[float]:
+    """Measure per-call MCP stdio latency over a single warm persistent ClientSession."""
+    server_params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "mcp_servers.triage_rules.server"],
+        cwd=str(REPO_ROOT),
+    )
+    timings: list[float] = []
+    async with stdio_client(server_params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            # Warm-up call
+            await session.call_tool(
+                "assess_acuity",
+                {
+                    "complaint": complaint,
+                    "age": 58,
+                    "vitals": vitals,
+                    "traceparent": generate_traceparent(),
+                },
+            )
+            for _ in range(runs):
+                t0 = time.perf_counter()
+                await session.call_tool(
+                    "assess_acuity",
+                    {
+                        "complaint": complaint,
+                        "age": 58,
+                        "vitals": vitals,
+                        "traceparent": generate_traceparent(),
+                    },
+                )
+                timings.append((time.perf_counter() - t0) * 1000.0)
+    return timings
+
+
 def main() -> int:
     local_client = TriageMCPClient(backend="local")
-    stdio_client = TriageMCPClient(backend="stdio", timeout_seconds=15.0)
+    stdio_client_cold = TriageMCPClient(backend="stdio", timeout_seconds=15.0)
     complaint = "Patient has crushing chest pain radiating to left arm"
     vitals = {"hr": 110, "spo2": 94, "sbp": 130, "rr": 22}
 
@@ -39,10 +79,12 @@ def main() -> int:
         local_client.assess_acuity(complaint, age=58, vitals=vitals)
         local_ms.append((time.perf_counter() - t0) * 1000.0)
 
+    warm_stdio_ms = asyncio.run(benchmark_warm_stdio(complaint, vitals, runs=50))
+
     stdio_ms: list[float] = []
     for _ in range(5):
         t0 = time.perf_counter()
-        stdio_client.assess_acuity(complaint, age=58, vitals=vitals)
+        stdio_client_cold.assess_acuity(complaint, age=58, vitals=vitals)
         stdio_ms.append((time.perf_counter() - t0) * 1000.0)
 
     # Measure schema size across the 3 MCP servers
@@ -74,6 +116,7 @@ def main() -> int:
         "| Backend | Runs | p50 (ms) | p95 (ms) | Mean (ms) |",
         "|:---|:---:|:---:|:---:|:---:|",
         f"| `local` (in-process) | {len(local_ms)} | {percentile(local_ms, 50):.2f} | {percentile(local_ms, 95):.2f} | {statistics.mean(local_ms):.2f} |",
+        f"| `stdio` (warm persistent session) | {len(warm_stdio_ms)} | {percentile(warm_stdio_ms, 50):.2f} | {percentile(warm_stdio_ms, 95):.2f} | {statistics.mean(warm_stdio_ms):.2f} |",
         f"| `stdio` (cold subprocess) | {len(stdio_ms)} | {percentile(stdio_ms, 50):.2f} | {percentile(stdio_ms, 95):.2f} | {statistics.mean(stdio_ms):.2f} |",
         "",
         "## Tool Schema Footprint",
